@@ -39,6 +39,7 @@ from fla.utils.hardware import (
     IS_AMD,
     IS_AMD_TMA_ARCH,
     IS_ARM,
+    IS_BF16X3_SUPPORTED,
     IS_GATHER_SUPPORTED,
     IS_INTEL,
     IS_INTEL_ALCHEMIST,
@@ -70,6 +71,7 @@ from fla.utils.hardware import (
     maxnreg_kwargs,
 )
 from fla.utils.testing import assert_close, get_abs_err, get_err_ratio
+from fla.utils.validation import validate_gva_heads, validate_gva_tensors
 
 is_amd = IS_AMD
 is_amd_tma_arch = IS_AMD_TMA_ARCH

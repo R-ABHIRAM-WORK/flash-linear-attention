@@ -13,13 +13,13 @@ from fla.ops.atk.chunk_atk_fwd import chunk_atk_fwd, recompute_atk_fwd
 from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu, chunk_gated_delta_rule_fwd_h
 from fla.ops.common.chunk_o import chunk_bwd_dqkwg, chunk_bwd_dv_local, chunk_fwd_o
 from fla.ops.cp import FLACPContext
-from fla.ops.gated_delta_rule.wy_fast import recompute_w_u_fwd
+from fla.ops.gated_delta_rule.chunk_fwd_wy import chunk_gated_delta_rule_fwd_wy
 from fla.ops.precond_gated_delta_rule.chunk_precond_kkt_fwd import chunk_precond_kkt_fwd
 from fla.ops.precond_gated_delta_rule.chunk_precond_wy_bwd import prepare_precond_wy_repr_bwd
 from fla.ops.utils import chunk_local_cumsum, solve_tril
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.index import prepare_chunk_indices
-from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
+from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard, validate_gva_tensors
 
 
 def chunk_precond_gated_delta_rule_fwd(
@@ -84,7 +84,7 @@ def chunk_precond_gated_delta_rule_fwd(
         output_dtype=k_read.dtype,
     )
     # obtain WY representation. u is actually the new v.
-    w, u = recompute_w_u_fwd(
+    w, u = chunk_gated_delta_rule_fwd_wy(
         k=k_read,
         v=v,
         beta=beta,
@@ -113,9 +113,9 @@ def chunk_precond_gated_delta_rule_fwd(
         h=h,
         g=g,
         scale=scale,
+        state_v_first=transpose_state_layout,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
-        state_v_first=transpose_state_layout,
     )
 
     return g, o, A, final_state, at
@@ -161,7 +161,7 @@ def chunk_precond_gated_delta_rule_bwd(
         log_atk_scale=log_atk_scale,
     )
 
-    w, u = recompute_w_u_fwd(
+    w, u = chunk_gated_delta_rule_fwd_wy(
         k=k_read,
         v=v,
         beta=beta,
@@ -185,8 +185,8 @@ def chunk_precond_gated_delta_rule_bwd(
     dv = chunk_bwd_dv_local(
         q=q,
         k=k_precond,
-        g=g,
         do=do,
+        g=g,
         scale=scale,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
@@ -196,30 +196,30 @@ def chunk_precond_gated_delta_rule_bwd(
         q=q,
         k=k_precond,
         w=w,
+        do=do,
+        dv=dv,
         g=g,
         h0=initial_state,
         dht=dht,
-        do=do,
-        dv=dv,
         scale=scale,
+        state_v_first=transpose_state_layout,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
-        state_v_first=transpose_state_layout,
     )
     dq, dk_precond, dw, dg = chunk_bwd_dqkwg(
         q=q,
         k=k_precond,
         v=v_new,
+        do=do,
+        h=h,
+        dh=dh,
         w=w,
         g=g,
-        h=h,
         dv=dv,
-        do=do,
-        dh=dh,
         scale=scale,
+        state_v_first=transpose_state_layout,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
-        state_v_first=transpose_state_layout,
     )
     # Asymmetric WY backward: produces separate grads for k_read and k_precond
     dk_read_wy, dk_precond_wy, dv, dbeta_wy, dg2 = prepare_precond_wy_repr_bwd(
@@ -361,7 +361,9 @@ class ChunkPrecondGatedDeltaRuleFunction(torch.autograd.Function):
         k_read = k
         k_write = k
 
-        dq, dk_read, dk_write, dv, dbeta_atk, dbeta, dg_atk, dg, dh0, dh0_atk, d_log_atk_scale = chunk_precond_gated_delta_rule_bwd(
+        (
+            dq, dk_read, dk_write, dv, dbeta_atk, dbeta, dg_atk, dg, dh0, dh0_atk, d_log_atk_scale,
+        ) = chunk_precond_gated_delta_rule_bwd(
             q=q,
             k_read=k_read,
             k_write=k_write,
@@ -399,7 +401,8 @@ class ChunkPrecondGatedDeltaRuleFunction(torch.autograd.Function):
             dg_atk.to(g_atk), dg.to(g),
             dbeta_atk.to(beta_atk), dbeta.to(beta),
             None, dh0, dh0_atk, None,  # scale, initial_state, initial_A_state, output_final_state
-            None, None, None, None, None,  # use_qk_l2norm_in_kernel, cu_seqlens, cu_seqlens_cpu, cp_context, transpose_state_layout
+            # use_qk_l2norm_in_kernel, cu_seqlens, cu_seqlens_cpu, cp_context, transpose_state_layout
+            None, None, None, None, None,
             None, None,  # x, eps
             d_log_atk_scale_out,  # log_atk_scale
         )
@@ -502,7 +505,9 @@ def chunk_precond_gated_delta_rule(
             output_final_state=True
         )
         # for variable-length inputs, the batch size `B` is expected to be 1 and `cu_seqlens` is required
-        >>> q, k, v, beta_atk, beta, g_atk, g = map(lambda x: rearrange(x, 'b t ... -> 1 (b t) ...'), (q, k, v, beta_atk, beta, g_atk, g))
+        >>> q, k, v, beta_atk, beta, g_atk, g = map(
+        ...     lambda x: rearrange(x, 'b t ... -> 1 (b t) ...'), (q, k, v, beta_atk, beta, g_atk, g)
+        ... )
         # for a batch with 4 sequences, `cu_seqlens` with 5 start/end positions are expected
         >>> cu_seqlens = q.new_tensor([0, 2048, 4096, 6144, 8192], dtype=torch.long)
         >>> o, ht, at = chunk_precond_gated_delta_rule(
@@ -513,17 +518,7 @@ def chunk_precond_gated_delta_rule(
         )
     """
     # Validate head dimensions
-    if q.shape[2] != k.shape[2]:
-        raise ValueError(
-            f"q and k must have the same number of heads, "
-            f"but got q.shape[2]={q.shape[2]} and k.shape[2]={k.shape[2]}"
-        )
-    H, HV = q.shape[2], v.shape[2]
-    if HV % H != 0:
-        raise ValueError(
-            f"For GVA, num_v_heads (HV={HV}) must be evenly divisible by "
-            f"num_heads (H={H}), but got HV % H = {HV % H}"
-        )
+    validate_gva_tensors(q, k, v)
 
     if cp_context is not None:
         raise NotImplementedError(
